@@ -1,0 +1,10 @@
+- insert:
+    - id: mdw-task-timers
+      name: '@local/mdw-task-timers'
+      config:
+        baseUrl: 'https://mdw.hanyunplat.com'
+        # Keep this empty: save the token with the plugin's "Change token"
+        # button, or launch DSH with MDW_TOKEN. Never commit a real token.
+        token: ''
+        refreshSeconds: 10
+        autoDone: true
