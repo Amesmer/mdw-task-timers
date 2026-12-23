@@ -186,21 +186,67 @@ export function businessSecondsBetween(startMs, endMs) {
 }
 
 /**
- * Read the latest `in_progress` transition from one issue timeline.
- * @param {unknown} timeline - `/api/issues/:id/timeline` response.
- * @returns epoch milliseconds, or null when the timeline has no such transition.
+ * Read the entries of one issue timeline.
+ *
+ * MDW answers `/api/issues/:id/timeline` with `{ value: [...], Count }`; a bare
+ * array is accepted as well so a route that returns one keeps working.
+ *
+ * @param {unknown} timeline - timeline response.
+ * @returns the activity entries, possibly empty.
  */
-export function inProgressAtFrom(timeline) {
-  if (!Array.isArray(timeline)) return null
-  for (let index = timeline.length - 1; index >= 0; index -= 1) {
-    const event = timeline[index]
+function timelineEntries(timeline) {
+  if (Array.isArray(timeline)) return timeline
+  if (timeline === null || typeof timeline !== 'object') return []
+  if (Array.isArray(timeline.value)) return timeline.value
+  if (Array.isArray(timeline.activities)) return timeline.activities
+  return []
+}
+
+/**
+ * Read every interval an issue spent in `in_progress` from its timeline.
+ *
+ * Dragging a card to 待办 and back to 进行中 leaves two intervals, and both
+ * count, so the timer keeps the time already worked instead of restarting at
+ * the latest transition. A `status_changed` that lands on `in_progress` while
+ * an interval is already open does not open a second one.
+ *
+ * @param {unknown} timeline - `/api/issues/:id/timeline` response.
+ * @returns closed intervals, the open one as `to: null`, the latest
+ *   `in_progress` transition instant, and whether the response was truncated.
+ */
+export function inProgressIntervalsFrom(timeline) {
+  const entries = timelineEntries(timeline)
+  const changes = []
+  for (const event of entries) {
     if (event === null || typeof event !== 'object') continue
     if (event.type !== 'activity' || event.action !== 'status_changed') continue
-    if (event.details?.to !== 'in_progress') continue
-    const time = typeof event.created_at === 'string' ? Date.parse(event.created_at) : Number.NaN
-    if (Number.isFinite(time)) return time
+    const to = typeof event.details?.to === 'string' ? event.details.to : ''
+    const at = typeof event.created_at === 'string' ? Date.parse(event.created_at) : Number.NaN
+    if (to === '' || !Number.isFinite(at)) continue
+    changes.push({ at, to })
   }
-  return null
+  changes.sort((left, right) => left.at - right.at)
+  const intervals = []
+  let openAt = null
+  let transitionAt = null
+  for (const change of changes) {
+    if (change.to !== 'in_progress') {
+      if (openAt !== null) {
+        if (change.at > openAt) intervals.push({ from: openAt, to: change.at })
+        openAt = null
+      }
+      continue
+    }
+    transitionAt = change.at
+    if (openAt === null) openAt = change.at
+  }
+  if (openAt !== null) intervals.push({ from: openAt, to: null })
+  const count = Number(timeline?.Count ?? timeline?.count)
+  return {
+    intervals,
+    transitionAt,
+    truncated: Number.isFinite(count) && count > entries.length,
+  }
 }
 
 /** Parse a positive estimated-hours value from issue metadata. */
@@ -232,16 +278,52 @@ export function compareRows(left, right) {
 
 /**
  * Turn one MDW issue into a browser row.
+ *
+ * `workedBeforeSeconds` holds the time of every interval that already closed,
+ * and `inProgressAt` is the start of the interval that is open right now, so
+ * the browser can keep ticking from there: total = before + open interval.
+ *
  * @param {Record<string, unknown>} issue - issue from `/api/issues`.
  * @param {Record<string, unknown>} workspace - owning workspace.
- * @param {{ at: number | null, source: 'timeline' | 'fallback' | 'missing' }} start - in-progress start.
+ * @param {ReturnType<typeof inProgressIntervalsFrom>} history - in-progress intervals.
  * @param {string} baseUrl - MDW origin for issue links.
  * @param {number} nowMs - snapshot instant.
  * @returns browser-facing work row.
  */
-export function normalizeRow(issue, workspace, start, baseUrl, nowMs) {
+export function normalizeRow(issue, workspace, history, baseUrl, nowMs) {
   const estimatedHours = estimatedHoursOf(issue)
-  const workedSeconds = start.at === null ? 0 : Math.floor(businessSecondsBetween(start.at, nowMs))
+  const stillInProgress = String(issue.status ?? 'in_progress') === 'in_progress'
+  let workedBeforeSeconds = 0
+  let openAt = null
+  for (const interval of history.intervals) {
+    if (interval.to === null) {
+      if (openAt === null || interval.from < openAt) openAt = interval.from
+      continue
+    }
+    workedBeforeSeconds += businessSecondsBetween(interval.from, interval.to)
+  }
+  let startAt = null
+  let startSource = 'missing'
+  let segments = 0
+  if (openAt !== null && stillInProgress) {
+    startAt = openAt
+    startSource = 'timeline'
+    segments = history.intervals.length
+  } else if (workedBeforeSeconds > 0 || history.transitionAt !== null) {
+    // The timeline never settled on an open interval that matches the current
+    // status. Keep what already closed and stop ticking until the next read.
+    startSource = 'timeline'
+    segments = history.intervals.length
+  } else {
+    const fallback = typeof issue.updated_at === 'string' ? Date.parse(issue.updated_at) : Number.NaN
+    if (Number.isFinite(fallback)) {
+      startAt = fallback
+      startSource = 'fallback'
+      segments = 1
+    }
+  }
+  const openSeconds = startAt === null ? 0 : businessSecondsBetween(startAt, nowMs)
+  const workedSeconds = Math.floor(workedBeforeSeconds + openSeconds)
   const ratio = estimatedHours === null ? null : workedSeconds / (estimatedHours * 3600)
   const slug = String(workspace.slug ?? '')
   return {
@@ -252,8 +334,11 @@ export function normalizeRow(issue, workspace, start, baseUrl, nowMs) {
     workspaceName: String(workspace.name ?? slug),
     status: String(issue.status ?? 'in_progress'),
     estimatedHours,
-    inProgressAt: start.at === null ? null : new Date(start.at).toISOString(),
-    inProgressAtSource: start.source,
+    inProgressAt: startAt === null ? null : new Date(startAt).toISOString(),
+    inProgressAtSource: startSource,
+    inProgressSegments: segments,
+    inProgressHistoryTruncated: history.truncated === true,
+    workedBeforeSeconds: Math.floor(workedBeforeSeconds),
     workedSeconds,
     ratio: ratio === null ? null : Number(ratio.toFixed(4)),
     over85: ratio !== null && ratio > WARN_RATIO,
@@ -656,14 +741,7 @@ function createReader(config, ctx) {
     const nowMs = Date.now()
     const rows = await mapLimit(pairs, CONCURRENCY, async ({ issue, workspace }) => {
       const timeline = await timelineFor(workspace, String(issue.id), token, signal, readEpoch)
-      const transitionAt = inProgressAtFrom(timeline)
-      const fallback = typeof issue.updated_at === 'string' ? Date.parse(issue.updated_at) : Number.NaN
-      const startAt = transitionAt ?? (Number.isFinite(fallback) ? fallback : null)
-      const start = {
-        at: startAt,
-        source: transitionAt !== null ? 'timeline' : startAt === null ? 'missing' : 'fallback',
-      }
-      const row = normalizeRow(issue, workspace, start, config.baseUrl, nowMs)
+      const row = normalizeRow(issue, workspace, inProgressIntervalsFrom(timeline), config.baseUrl, nowMs)
       const warning = await maybeAutoDone(row, workspace, token, signal)
       if (warning !== null) warnings.push(warning)
       return row

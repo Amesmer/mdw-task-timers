@@ -29,6 +29,8 @@ window.__ModuleLoader__.load({
       'estimate.label': '预估 {hours}h',
       'progress.label': '{percent}%',
       'progress.aria': '已投入 {duration}，预估 {hours} 小时，完成 {percent}%',
+      'history.segments': '累计 {count} 段进行中',
+      'history.segmentsHint': '该任务多次进入进行中，这里显示所有时段累计的工时',
       'empty.title': '当前没有进行中的任务',
       'empty.hint': '按工作日 08:30–12:00 / 13:00–17:30 计工时 · 上次同步 {time}',
       'page.subtitle': '工作日 08:30–12:00 / 13:00–17:30 · 8 小时/天',
@@ -107,6 +109,8 @@ window.__ModuleLoader__.load({
       'estimate.label': 'Estimate {hours}h',
       'progress.label': '{percent}%',
       'progress.aria': 'Spent {duration}, estimate {hours} hours, {percent}% complete',
+      'history.segments': '{count} in-progress periods',
+      'history.segmentsHint': 'This issue entered in-progress more than once; the timer sums every period',
       'empty.title': 'No issues in progress',
       'empty.hint': 'Counts Monday–Friday 08:30–12:00 and 13:00–17:30 · last synced {time}',
       'page.subtitle': 'Mon–Fri 08:30–12:00 / 13:00–17:30 · 8h/day',
@@ -545,15 +549,27 @@ window.__ModuleLoader__.load({
       return Number.isFinite(hours) && hours > 0 ? hours : null
     }
 
+    /**
+     * Accumulate one row: the intervals the Host already closed plus the
+     * interval that is open right now, which keeps ticking locally.
+     */
     function workStats(task, nowMs) {
       const start = inProgressStart(task)
-      const worked = start === null ? null : businessSecondsBetween(start, nowMs)
+      const previous = Number(task.workedBeforeSeconds)
+      const previousSeconds = Number.isFinite(previous) && previous > 0 ? previous : 0
+      const liveSeconds = start === null ? null : businessSecondsBetween(start, nowMs)
+      const worked = start === null
+        ? previousSeconds > 0 ? previousSeconds : null
+        : previousSeconds + liveSeconds
       const estimated = estimatedHoursOf(task)
       const ratio = estimated === null || worked === null ? null : worked / (estimated * 3600)
       const autoDone = task.autoDone === true
+      const segments = Number(task.inProgressSegments)
       return {
         start,
         worked,
+        previousSeconds,
+        segments: Number.isFinite(segments) && segments > 0 ? segments : 1,
         estimated,
         ratio,
         percent: ratio === null ? null : Math.round(ratio * 100),
@@ -563,6 +579,11 @@ window.__ModuleLoader__.load({
         status: autoDone ? 'autoDone' : typeof task.status === 'string' ? task.status : 'unknown',
         duration: worked === null ? '—' : durationText(worked),
       }
+    }
+
+    /** One phrase that explains a total spread over several in-progress rounds. */
+    function segmentNoteOf(stats, t) {
+      return stats.segments > 1 ? t('history.segments', { count: String(stats.segments) }) : ''
     }
 
     function StopwatchGlyph({ size = 18 }) {
@@ -1106,16 +1127,15 @@ window.__ModuleLoader__.load({
       const showBadge = inProgressCount > 0 || state.phase === 'ready' || state.phase === 'stale'
 
       const rows = tasks.map((task) => {
-        const start = inProgressStart(task)
-        const worked = start === null ? null : businessSecondsBetween(start, nowMs)
-        const duration = worked === null ? '—' : durationText(worked)
-        const estimated = estimatedHoursOf(task)
-        const ratio = estimated === null || worked === null ? null : worked / (estimated * 3600)
-        const percent = ratio === null ? null : Math.round(ratio * 100)
-        const over85 = ratio !== null && ratio > 0.85
-        const over95 = ratio !== null && ratio > 0.95
-        const autoDone = task.autoDone === true
-        const status = autoDone ? 'autoDone' : typeof task.status === 'string' ? task.status : 'unknown'
+        const stats = workStats(task, nowMs)
+        const worked = stats.worked
+        const duration = stats.duration
+        const estimated = stats.estimated
+        const percent = stats.percent
+        const over85 = stats.over85
+        const over95 = stats.over95
+        const autoDone = stats.autoDone
+        const status = stats.status
         const estimateText = estimated === null ? null : t('estimate.label', {
           hours: Number.isInteger(estimated) ? String(estimated) : estimated.toFixed(1),
         })
@@ -1124,6 +1144,8 @@ window.__ModuleLoader__.load({
           : percent === null
             ? t('time.ariaWork', { duration })
             : t('progress.aria', { duration, hours: String(estimated), percent: String(percent) })
+        const segmentNote = segmentNoteOf(stats, t)
+        const timeTitle = segmentNote === '' ? timeAria : `${timeAria} · ${segmentNote}`
         const autoNote = autoDone
           ? t('autoDone.done')
           : task.autoDoneSkipped ? t('autoDone.skipped') : task.autoDoneError ? t('autoDone.failed') : ''
@@ -1150,13 +1172,13 @@ window.__ModuleLoader__.load({
             className: 'mdwtt-progress',
             'data-over': over85 ? 'true' : 'false',
             'data-over95': over95 ? 'true' : 'false',
-            title: autoNote === '' ? timeAria : `${timeAria} · ${autoNote}`,
+            title: autoNote === '' ? timeTitle : `${timeTitle} · ${autoNote}`,
           },
           t('progress.label', { percent: String(percent) }),
           h('span', { className: 'mdwtt-progress-sub' }, ` · ${estimateText}`),
           ),
-          h('span', { key: 'clock', className: 'mdwtt-clock', title: timeAria },
-            h('span', { className: 'mdwtt-time', 'aria-label': timeAria }, duration),
+          h('span', { key: 'clock', className: 'mdwtt-clock', title: timeTitle },
+            h('span', { className: 'mdwtt-time', 'aria-label': timeTitle }, duration),
           ),
           hasLink ? h('span', { key: 'ext', className: 'mdwtt-ext', 'aria-hidden': true }, '↗') : null,
         ]
@@ -1387,6 +1409,7 @@ window.__ModuleLoader__.load({
               hours: String(stats.estimated),
               percent: String(stats.percent),
             })
+        const segmentNote = segmentNoteOf(stats, t)
         const estimate = stats.estimated === null ? null : t('page.estimate', {
           hours: Number.isInteger(stats.estimated) ? String(stats.estimated) : stats.estimated.toFixed(1),
         })
@@ -1416,9 +1439,14 @@ window.__ModuleLoader__.load({
           workspaceName === '' ? null : h('span', { title: t('workspaceTitle', { name: workspaceName }) }, workspaceName),
           estimate === null ? null : h('span', null, estimate),
           h('span', null, t(statusKey(stats.status))),
+          segmentNote === '' ? null : h('span', { title: t('history.segmentsHint') }, segmentNote),
         ),
         h('div', { className: 'mdwpage-meter' },
-          h('span', { className: 'mdwpage-timer', 'aria-label': timeAria },
+          h('span', {
+            className: 'mdwpage-timer',
+            'aria-label': segmentNote === '' ? timeAria : `${timeAria} · ${segmentNote}`,
+            title: stats.start === null ? undefined : timeAria,
+          },
             stats.duration,
             h('span', { className: 'mdwpage-timerlabel' }, t('page.worked')),
           ),

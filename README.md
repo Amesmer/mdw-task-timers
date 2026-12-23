@@ -40,9 +40,18 @@ store) or `MDW_TOKEN` from its launch environment.
   visible MDW workspace.
 - Issue identifier/title, workspace, estimate (`metadata.estimated_hours`),
   worked time, and completion percent.
-- The timer starts at the latest `status_changed → in_progress` event in the
-  issue timeline. If the timeline has no such event, the row falls back to
+- Worked time is the sum of every interval the issue spent in `in_progress`,
+  read from the `status_changed` activities in its timeline. Dragging a card to
+  待办 and back to 进行中 starts a second interval instead of resetting the
+  timer, so the hours already worked stay counted; the row shows how many
+  intervals make up the total.
+- If the timeline has no `in_progress` transition at all, the row falls back to
   `updated_at` for display, but auto-done is not attempted from a fallback.
+- The open interval advances once per second in the browser: the Host sends the
+  closed intervals' seconds plus the instant the current interval started, so a
+  long-running card keeps ticking without re-reading the timeline. The list
+  syncs every 10 seconds by default; manual refresh bypasses the short Host
+  cache.
 - The timer advances once per second. The list syncs every 10 seconds by
   default; manual refresh bypasses the short Host cache.
 
@@ -54,18 +63,21 @@ Work time is counted in Asia/Shanghai, Monday through Friday, inside:
 - 13:00–17:30
 
 That is 8 hours per workday; lunch and weekends are excluded. Public holidays
-are not excluded. The timer does not run outside these windows. The calculation
-is duplicated in the Host (for thresholds/auto-done) and in the browser (for
-the per-second display), using the same windows.
+are not excluded. Time spent outside these windows is not counted, and each
+closed interval ends exactly at its status-change instant. The calculation is
+duplicated in the Host (for the closed intervals and the thresholds) and in the
+browser (for the per-second display of the open interval), using the same
+windows.
 
 ## 85% and 95%
 
 - `worked time > 85% × estimated_hours`: the entire row turns red.
 - `worked time > 95% × estimated_hours`: the Host attempts to move the linked
   issue to `done` with `PUT /api/issues/<id>` and body `{ status: 'done' }`.
+- Both thresholds use the accumulated time of every in-progress interval.
 - Before auto-done, the Host calls `/api/issues/<id>/active-task`. If any agent
   task is still active, it skips auto-done and reports the reason in the dock.
-- Auto-done requires a timeline-derived in-progress start and a positive
+- Auto-done requires a timeline-derived in-progress interval and a positive
   estimate. Failed writes are retried after 60 seconds and reported in the
   dock. Auto-done can be disabled with `autoDone: false`.
 
@@ -81,6 +93,12 @@ and reads:
 - `GET /api/issues/<id>/timeline`
 - `GET /api/issues/<id>/active-task` (only at the auto-done threshold)
 - `PUT /api/issues/<id>` (only for auto-done)
+
+The timeline answers `{ value: [...], Count }`; a bare array is accepted too.
+Only `activity` entries with `action: 'status_changed'` matter, and their
+`details.to` / `details.from` name the status move. When `Count` exceeds the
+returned entries the row is marked `inProgressHistoryTruncated` and the total
+is an undercount rather than a guess.
 
 It then serves the joined snapshot over the authenticated same-origin route
 `/api/mdw-timers`. The token stays on the Host and is never included in the

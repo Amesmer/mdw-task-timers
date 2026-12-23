@@ -1,9 +1,9 @@
 {
   "name": "@local/mdw-task-timers",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Left-sidebar MDW work page and composer timers for in-progress issues, with 85% red, 95% auto-done, and an in-place MDW token change",
+  "description": "Left-sidebar MDW work page and composer timers that sum every in-progress interval, with 85% red, 95% auto-done, and an in-place MDW token change",
   "license": "MIT",
   "exports": {
     ".": "./index.js",
